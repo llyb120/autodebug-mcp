@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -18,18 +16,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// HttpRequest 定义单个HTTP请求
-type HttpRequest struct {
-	Path    string            `json:"path" jsonschema:"请求路径，如 /api/users"`
-	Method  string            `json:"method,omitempty" jsonschema:"HTTP方法，默认GET，有body时默认POST"`
-	Body    string            `json:"body,omitempty" jsonschema:"请求体，JSON格式"`
-	Headers map[string]string `json:"headers,omitempty" jsonschema:"请求头"`
-}
-
 // devIntelligenceArgs 定义工具参数
 type devIntelligenceArgs struct {
-	CurlCommands []string      `json:"curl_commands,omitempty" jsonschema:"curl命令数组"`
-	Requests     []HttpRequest `json:"requests,omitempty" jsonschema:"HTTP请求数组，与curl_commands二选一"`
+	CurlCommands []string `json:"curl_commands" jsonschema:"curl命令数组"`
 }
 
 // ProcessHandle 封装进程和等待 channel
@@ -57,12 +46,7 @@ func registerDevIntelligenceTool(server *mcp.Server) {
 func handleDevIntelligence(ctx context.Context, _ *mcp.CallToolRequest, args devIntelligenceArgs) (*mcp.CallToolResult, any, error) {
 	clearDebugLog()
 	debugLog("handleDevIntelligence called")
-	debugLog("args: CurlCommands=%v, Requests=%v", args.CurlCommands, args.Requests)
-
-	// 检查参数：curl_commands 和 requests 至少要有一个
-	if len(args.CurlCommands) == 0 && len(args.Requests) == 0 {
-		return errorResult("参数错误：curl_commands 和 requests 至少需要提供一个"), nil, nil
-	}
+	debugLog("args: CurlCommands=%v", args.CurlCommands)
 
 	// 使用exe同目录的config.md
 	configFile := getDefaultConfigPath()
@@ -86,7 +70,7 @@ func handleDevIntelligence(ctx context.Context, _ *mcp.CallToolRequest, args dev
 	debugLog("final args: ProjectDir=%s", projectDir)
 	debugLog("final args: ProjectEnv=%s", projectEnv)
 	debugLog("final args: HealthzURL=%s", healthzURL)
-	debugLog("final args: CurlCommands=%v, Requests=%v", args.CurlCommands, args.Requests)
+	debugLog("final args: CurlCommands=%v", args.CurlCommands)
 
 	var logBuffer bytes.Buffer
 	var logMu sync.Mutex
@@ -112,38 +96,18 @@ func handleDevIntelligence(ctx context.Context, _ *mcp.CallToolRequest, args dev
 		return errorResult(fmt.Sprintf("健康检查失败: %v\n\n日志:\n%s", err, logs)), nil, nil
 	}
 
-	debugLog("healthz ok, executing requests...")
+	debugLog("healthz ok, executing curl commands...")
 	// 清空启动期间的日志，只保留请求期间的日志
 	logMu.Lock()
 	logBuffer.Reset()
 	logMu.Unlock()
 
-	// 设置超时
-	reqCtx, reqCancel := context.WithTimeout(ctx, 60*time.Second)
-	defer reqCancel()
+	// 串行执行多个curl命令，设置超时
+	curlCtx, curlCancel := context.WithTimeout(ctx, 60*time.Second)
+	results := executeCurlCommands(curlCtx, args.CurlCommands, &logBuffer, &logMu)
+	curlCancel()
 
-	var results []CurlResult
-
-	// 从 healthzURL 提取 baseURL
-	baseURL, err := extractBaseURL(healthzURL)
-	if err != nil {
-		debugLog("extract baseURL error: %v", err)
-		stopProcess(ph)
-		return errorResult(fmt.Sprintf("从健康检查URL提取baseURL失败: %v", err)), nil, nil
-	}
-	debugLog("baseURL: %s", baseURL)
-
-	// 优先使用 requests 参数
-	if len(args.Requests) > 0 {
-		debugLog("executing %d http requests...", len(args.Requests))
-		results = executeHttpRequests(reqCtx, args.Requests, baseURL, &logBuffer, &logMu)
-	} else {
-		// 使用 curl_commands 参数
-		debugLog("executing %d curl commands...", len(args.CurlCommands))
-		results = executeCurlCommands(reqCtx, args.CurlCommands, baseURL, &logBuffer, &logMu)
-	}
-
-	debugLog("requests done, stopping process...")
+	debugLog("curl done, stopping process...")
 	stopProcess(ph)
 	debugLog("process stopped, formatting results...")
 
@@ -264,24 +228,6 @@ func checkHealth(url string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// extractBaseURL 从完整URL中提取 scheme://host:port
-func extractBaseURL(fullURL string) (string, error) {
-	u, err := url.Parse(fullURL)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%s://%s", u.Scheme, u.Host), nil
-}
-
-// buildFullURL 将 baseURL 和 path 组合成完整URL
-func buildFullURL(baseURL, path string) string {
-	// 确保 path 以 / 开头
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	return baseURL + path
-}
-
 func executeCurl(ctx context.Context, curlCommand string) (string, error) {
 	args := parseCurlCommand(curlCommand)
 	if len(args) == 0 {
@@ -308,143 +254,10 @@ func executeCurl(ctx context.Context, curlCommand string) (string, error) {
 	return string(output), nil
 }
 
-// executeHttpRequest 执行单个HTTP请求
-func executeHttpRequest(ctx context.Context, req HttpRequest, baseURL string) (string, error) {
-	// 构建完整URL
-	fullURL := buildFullURL(baseURL, req.Path)
-	debugLog("executeHttpRequest: path=%s, fullURL=%s, method=%s, body=%s", req.Path, fullURL, req.Method, req.Body)
-
-	// 确定HTTP方法
-	method := req.Method
-	if method == "" {
-		if req.Body != "" {
-			method = "POST"
-		} else {
-			method = "GET"
-		}
-	}
-
-	// 创建请求
-	var bodyReader io.Reader
-	if req.Body != "" {
-		bodyReader = strings.NewReader(req.Body)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
-	if err != nil {
-		return "", fmt.Errorf("创建请求失败: %v", err)
-	}
-
-	// 设置默认Content-Type
-	if req.Body != "" {
-		httpReq.Header.Set("Content-Type", "application/json")
-	}
-
-	// 设置自定义请求头
-	for k, v := range req.Headers {
-		httpReq.Header.Set(k, v)
-	}
-
-	// 执行请求
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return "", fmt.Errorf("请求失败: %v", err)
-	}
-	defer resp.Body.Close()
-
-	// 读取响应
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("读取响应失败: %v", err)
-	}
-
-	result := fmt.Sprintf("HTTP %d %s\n%s", resp.StatusCode, resp.Status, string(body))
-	debugLog("executeHttpRequest: done, status=%d, body len=%d", resp.StatusCode, len(body))
-	return result, nil
-}
-
-// executeHttpRequests 串行执行多个HTTP请求
-func executeHttpRequests(ctx context.Context, requests []HttpRequest, baseURL string, logBuffer *bytes.Buffer, logMu *sync.Mutex) []CurlResult {
+func executeCurlCommands(ctx context.Context, commands []string, logBuffer *bytes.Buffer, logMu *sync.Mutex) []CurlResult {
 	var results []CurlResult
 
-	debugLog("executeHttpRequests: starting %d requests, baseURL=%s", len(requests), baseURL)
-
-	for i, req := range requests {
-		debugLog("executeHttpRequests: [%d/%d] starting", i+1, len(requests))
-
-		// 检查上下文是否已取消
-		select {
-		case <-ctx.Done():
-			debugLog("executeHttpRequests: context cancelled")
-			results = append(results, CurlResult{
-				Command: fmt.Sprintf("[%d] %s %s", i+1, req.Method, req.Path),
-				Error:   "执行被取消",
-			})
-			return results
-		default:
-		}
-
-		// 记录执行前的日志位置
-		logMu.Lock()
-		logStart := logBuffer.Len()
-		logMu.Unlock()
-
-		// 执行请求
-		output, err := executeHttpRequest(ctx, req, baseURL)
-
-		// 等待日志收集
-		time.Sleep(100 * time.Millisecond)
-
-		// 获取本次请求期间的日志
-		logMu.Lock()
-		logs := logBuffer.String()[logStart:]
-		logMu.Unlock()
-
-		// 构建命令描述
-		method := req.Method
-		if method == "" {
-			if req.Body != "" {
-				method = "POST"
-			} else {
-				method = "GET"
-			}
-		}
-		fullURL := buildFullURL(baseURL, req.Path)
-		cmdDesc := fmt.Sprintf("[%d] %s %s", i+1, method, fullURL)
-		if req.Body != "" {
-			cmdDesc += fmt.Sprintf(" (body: %s)", truncateString(req.Body, 50))
-		}
-
-		result := CurlResult{
-			Command: cmdDesc,
-			Output:  output,
-			Logs:    logs,
-		}
-		if err != nil {
-			result.Error = err.Error()
-		}
-		results = append(results, result)
-
-		debugLog("executeHttpRequests: [%d/%d] done", i+1, len(requests))
-	}
-
-	debugLog("executeHttpRequests: all done")
-	return results
-}
-
-// truncateString 截断字符串
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
-}
-
-func executeCurlCommands(ctx context.Context, commands []string, baseURL string, logBuffer *bytes.Buffer, logMu *sync.Mutex) []CurlResult {
-	var results []CurlResult
-
-	debugLog("executeCurlCommands: starting %d commands, baseURL=%s", len(commands), baseURL)
+	debugLog("executeCurlCommands: starting %d commands", len(commands))
 
 	for i, cmd := range commands {
 		debugLog("executeCurlCommands: [%d/%d] starting", i+1, len(commands))
@@ -461,17 +274,13 @@ func executeCurlCommands(ctx context.Context, commands []string, baseURL string,
 		default:
 		}
 
-		// 替换 curl 命令中的 URL 为目标服务地址
-		processedCmd := replaceCurlURL(cmd, baseURL)
-		debugLog("executeCurlCommands: processed cmd: %s", processedCmd)
-
 		// 记录执行前的日志位置
 		logMu.Lock()
 		logStart := logBuffer.Len()
 		logMu.Unlock()
 
 		// 执行curl
-		output, err := executeCurl(ctx, processedCmd)
+		output, err := executeCurl(ctx, cmd)
 
 		// 等待日志收集
 		time.Sleep(100 * time.Millisecond)
@@ -482,7 +291,7 @@ func executeCurlCommands(ctx context.Context, commands []string, baseURL string,
 		logMu.Unlock()
 
 		result := CurlResult{
-			Command: fmt.Sprintf("[%d] %s", i+1, processedCmd),
+			Command: fmt.Sprintf("[%d] %s", i+1, cmd),
 			Output:  output,
 			Logs:    logs,
 		}
@@ -496,36 +305,6 @@ func executeCurlCommands(ctx context.Context, commands []string, baseURL string,
 
 	debugLog("executeCurlCommands: all done")
 	return results
-}
-
-// replaceCurlURL 替换 curl 命令中的 URL，保留 path 部分，替换 host 和 port
-func replaceCurlURL(curlCmd, baseURL string) string {
-	// 匹配 URL 模式：http(s)://host(:port)?/path 或直接 /path
-	// 支持两种情况：
-	// 1. curl http://localhost:8080/api/test -> curl baseURL/api/test
-	// 2. curl /api/test -> curl baseURL/api/test
-
-	// 正则匹配完整 URL
-	urlPattern := regexp.MustCompile(`(https?://[^/\s'"]+)(/[^\s'"]*)?`)
-	result := urlPattern.ReplaceAllStringFunc(curlCmd, func(match string) string {
-		// 提取 path 部分
-		u, err := url.Parse(match)
-		if err != nil {
-			return match
-		}
-		path := u.Path
-		if u.RawQuery != "" {
-			path += "?" + u.RawQuery
-		}
-		if path == "" {
-			path = "/"
-		}
-		return buildFullURL(baseURL, path)
-	})
-
-	// 如果没有匹配到完整 URL，检查是否是纯 path 形式（以 / 开头）
-	// 这种情况需要更复杂的处理，暂时跳过
-	return result
 }
 
 func parseCurlCommand(command string) []string {
