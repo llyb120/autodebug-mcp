@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dev-intelligence": {
+      "command": "D:\\project\\intel_mcp\\intel_mcp.exe",
+      "env": {
+        "CONFIG_FILE": "D:\\project\\intel_mcp\\config.md"
+      }
+    }
+  }
+}
