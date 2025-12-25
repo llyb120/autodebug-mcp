@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -104,7 +106,7 @@ func handleDevIntelligence(ctx context.Context, _ *mcp.CallToolRequest, args dev
 
 	// 串行执行多个curl命令，设置超时
 	curlCtx, curlCancel := context.WithTimeout(ctx, 60*time.Second)
-	results := executeCurlCommands(curlCtx, args.CurlCommands, &logBuffer, &logMu)
+	results := executeCurlCommands(curlCtx, args.CurlCommands, healthzURL, &logBuffer, &logMu)
 	curlCancel()
 
 	debugLog("curl done, stopping process...")
@@ -254,7 +256,7 @@ func executeCurl(ctx context.Context, curlCommand string) (string, error) {
 	return string(output), nil
 }
 
-func executeCurlCommands(ctx context.Context, commands []string, logBuffer *bytes.Buffer, logMu *sync.Mutex) []CurlResult {
+func executeCurlCommands(ctx context.Context, commands []string, healthzURL string, logBuffer *bytes.Buffer, logMu *sync.Mutex) []CurlResult {
 	var results []CurlResult
 
 	debugLog("executeCurlCommands: starting %d commands", len(commands))
@@ -279,8 +281,11 @@ func executeCurlCommands(ctx context.Context, commands []string, logBuffer *byte
 		logStart := logBuffer.Len()
 		logMu.Unlock()
 
+		// 替换curl命令中的{host}和{port}
+		actualCmd := replaceCurlHostPort(cmd, healthzURL)
+
 		// 执行curl
-		output, err := executeCurl(ctx, cmd)
+		output, err := executeCurl(ctx, actualCmd)
 
 		// 等待日志收集
 		time.Sleep(100 * time.Millisecond)
@@ -305,6 +310,30 @@ func executeCurlCommands(ctx context.Context, commands []string, logBuffer *byte
 
 	debugLog("executeCurlCommands: all done")
 	return results
+}
+
+// replaceCurlHostPort 将curl命令中URL的host:port替换为目标服务地址
+func replaceCurlHostPort(curlCommand, healthzURL string) string {
+	u, err := url.Parse(healthzURL)
+	if err != nil {
+		return curlCommand
+	}
+
+	targetHost := u.Hostname()
+	targetPort := u.Port()
+	if targetPort == "" {
+		if u.Scheme == "https" {
+			targetPort = "443"
+		} else {
+			targetPort = "80"
+		}
+	}
+	targetHostPort := targetHost + ":" + targetPort
+
+	// 匹配 http:// 或 https:// 后面的 host:port
+	re := regexp.MustCompile(`(https?://)([^/\s"']+)`)
+	result := re.ReplaceAllString(curlCommand, "${1}"+targetHostPort)
+	return result
 }
 
 func parseCurlCommand(command string) []string {
