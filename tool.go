@@ -312,17 +312,18 @@ func executeCurlCommands(ctx context.Context, commands []string, healthzURL stri
 	return results
 }
 
-// replaceCurlHostPort 将curl命令中URL的host:port替换为目标服务地址
+// replaceCurlHostPort 将curl命令中URL的host:port替换为目标服务地址，同时匹配协议(http/https)
 func replaceCurlHostPort(curlCommand, healthzURL string) string {
 	u, err := url.Parse(healthzURL)
 	if err != nil {
 		return curlCommand
 	}
 
+	targetScheme := u.Scheme // 使用目标服务的协议（通常是 http）
 	targetHost := u.Hostname()
 	targetPort := u.Port()
 	if targetPort == "" {
-		if u.Scheme == "https" {
+		if targetScheme == "https" {
 			targetPort = "443"
 		} else {
 			targetPort = "80"
@@ -330,9 +331,9 @@ func replaceCurlHostPort(curlCommand, healthzURL string) string {
 	}
 	targetHostPort := targetHost + ":" + targetPort
 
-	// 匹配 http:// 或 https:// 后面的 host:port
-	re := regexp.MustCompile(`(https?://)([^/\s"']+)`)
-	result := re.ReplaceAllString(curlCommand, "${1}"+targetHostPort)
+	// 匹配 http:// 或 https:// 后面的 host:port，替换为目标服务的协议和地址
+	re := regexp.MustCompile(`https?://[^/\s"']+`)
+	result := re.ReplaceAllString(curlCommand, targetScheme+"://"+targetHostPort)
 	return result
 }
 

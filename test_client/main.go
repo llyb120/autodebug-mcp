@@ -78,6 +78,6 @@ func sendRequest(w io.Writer, id int, method string, params any) {
 func readOutput(name string, r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
-		fmt.Printf("[%s] %s\n", name, scanner.Text())
+		fmt.Printf("%s\r\n", scanner.Text())
 	}
 }
